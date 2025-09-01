@@ -1,0 +1,115 @@
+name: "Model Scan (SecuraAI) – SARIF Upload"
+description: "Install closed-source scanner from private index, run scan, upload SARIF"
+author: "Your Org"
+inputs:
+  target_hf:
+    description: "HF repo@rev (e.g. org/model@2950c41)"
+    required: false
+  target_path:
+    description: "Local path to model dir"
+    required: false
+  target_sm_arn:
+    description: "SageMaker ModelPackage ARN"
+    required: false
+  profile:
+    description: "Policy profile"
+    default: "global"
+  scanner_version:
+    description: "securaai-scanner version (semver range)"
+    default: "1.*"
+  allow_extras:
+    description: "Scanner extras (onnx|tf|torch,comma-separated)"
+    default: "onnx"
+  soft_fail:
+    description: "Don't fail job on policy failure (exit 2)"
+    default: "false"
+  private_index_url:
+    description: "Private PyPI/Artifact index URL (use a repo secret)"
+    required: false
+  license_key:
+    description: "Product license key (use a repo secret)"
+    required: false
+  extra_cli:
+    description: "Extra flags passed to `secura scan`"
+    required: false
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with: { python-version: "3.11" }
+
+    - name: Configure private index (pip.conf)
+      if: inputs.private_index_url != ''
+      shell: bash
+      run: |
+        mkdir -p ~/.pip
+        {
+          echo "[global]"
+          echo "extra-index-url = ${{ inputs.private_index_url }}"
+        } > ~/.pip/pip.conf
+
+    - name: Install scanner
+      shell: bash
+      run: |
+        python -m pip install -U "pip>=23.3" wheel setuptools
+        pip install "securaai-scanner[${{ inputs.allow_extras }}]==${{ inputs.scanner_version }}"
+
+    - name: Prepare reports dir
+      shell: bash
+      run: mkdir -p reports
+
+    - name: Run scan
+      id: scan
+      shell: bash
+      env:
+        SECURAAI_LICENSE: ${{ inputs.license_key }}
+      run: |
+        set -e
+        CMD="secura scan --profile '${{ inputs.profile }}' --out reports --sarif-out reports/scan.sarif --sbom-out reports/model.cdx.json --ci --fail-policy"
+        if [[ -n "${{ inputs.target_hf }}" ]]; then
+          CMD="$CMD --hf '${{ inputs.target_hf }}'"
+        elif [[ -n "${{ inputs.target_sm_arn }}" ]]; then
+          CMD="$CMD --sm-arn '${{ inputs.target_sm_arn }}'"
+        elif [[ -n "${{ inputs.target_path }}" ]]; then
+          CMD="$CMD --path '${{ inputs.target_path }}'"
+        else
+          echo "ERROR: provide one of target_hf | target_path | target_sm_arn"; exit 3
+        fi
+        if [[ -n "${{ inputs.extra_cli }}" ]]; then
+          CMD="$CMD ${{ inputs.extra_cli }}"
+        fi
+        echo "Running SecuraAI scan..."
+        set +e
+        eval "$CMD"
+        EXIT_CODE=$?
+        echo "scanner_exit=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+        if [[ "${{ inputs.soft_fail }}" == "true" && "$EXIT_CODE" -eq 2 ]]; then
+          echo "Policy failed but soft_fail=true. Continuing."
+          exit 0
+        else
+          exit $EXIT_CODE
+        fi
+
+    - name: Upload SARIF
+      if: always()
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: reports/scan.sarif
+
+    - name: Upload full reports
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: model-scan-reports
+        path: reports/
+
+    - name: Job summary
+      if: always()
+      shell: bash
+      run: |
+        echo "## Model Scan (SecuraAI)" >> $GITHUB_STEP_SUMMARY
+        echo "- Exit code: \`${{ steps.scan.outputs.scanner_exit }}\`" >> $GITHUB_STEP_SUMMARY
+        echo "- SARIF in **Security → Code scanning alerts**" >> $GITHUB_STEP_SUMMARY
+        echo "- Artifacts: **model-scan-reports**" >> $GITHUB_STEP_SUMMARY
